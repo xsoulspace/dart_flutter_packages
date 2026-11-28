@@ -74,6 +74,21 @@ List<int> qwenCheckpointEosIds(String? snapshotDir) {
   return const <int>[151645, 151643];
 }
 
+/// Removes stray/orphan think markers before tool-call parsing. A real
+/// prefilled `<think>…</think>` region is left intact so the qualified
+/// syntax profile can mask it with exact source spans.
+String _normalizeThinkForTools(
+  String text, {
+  required bool thinkingPrefilled,
+}) {
+  if (thinkingPrefilled &&
+      text.trimLeft().startsWith('<think>') &&
+      text.contains('</think>')) {
+    return text;
+  }
+  return text.replaceAll('<think>', '').replaceAll('</think>', '');
+}
+
 String _stripThinkSpan(String text) {
   final start = text.indexOf('<think>');
   if (start < 0) return text;
@@ -888,8 +903,20 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
       );
     }
     final rawOutput = _stripEosLiteral(completion.text);
+    // A tiny cast often emits a bare `</think>` without its opening tag.
+    // Tool-call syntax treats that as an ambiguous thinking region and
+    // refuses the whole response. Normalize orphan markers for PARSING
+    // only; the verbatim rawOutput stays as evidence and presentation is
+    // still cleaned below.
+    final toolText = _normalizeThinkForTools(
+      rawOutput,
+      thinkingPrefilled: hasThinkingSwitch && effectiveThinking,
+    );
+    if (toolText != rawOutput) {
+      warnings.add('orphan_think_tokens_normalized');
+    }
     final normalized = normalizeNativeTextCalls(
-      text: rawOutput,
+      text: toolText,
       syntax: toolSyntax,
       registry: toolRegistry,
       thinkingPrefilled: hasThinkingSwitch && effectiveThinking,
