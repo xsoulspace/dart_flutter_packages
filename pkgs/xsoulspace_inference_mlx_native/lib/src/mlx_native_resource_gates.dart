@@ -35,12 +35,28 @@ import 'dart:io';
 /// hand a new allocation without squeezing running apps, and it is the
 /// number the owner cross-checks against Activity Monitor.
 ///
-/// Read fresh on every gate evaluation: available memory is exactly the
-/// fact that changes between a refused retry and the one that passes,
-/// so caching would hide the recovery. Sensor failure or non-macOS
-/// degrades to null — the caller allows with a warning, never blocks a
-/// machine it cannot see.
+/// Sensing is on-demand (the host app refreshes the budget when the Models
+/// surface opens and when the user acts on a row — there is no periodic
+/// budget poller). A SHORT device-global window (5s) coalesces a burst of
+/// those on-demand calls into ONE `vm_stat`/`sysctl` set: three process
+/// spawns per call is far too expensive to repeat at every rebuild. The
+/// load gate reads through the same window (its public seam is unchanged);
+/// a consented `force` load bypasses the gate entirely. Sensor failure or
+/// non-macOS degrades to null — the caller allows with a warning, never
+/// blocks a machine it cannot see.
 final class MemoryFacts {
+  /// Coalescing window for repeated on-demand reads (2026-11-28). Long
+  /// enough to absorb a rebuild burst, short enough that a load refused
+  /// on tight memory re-senses on the user's next deliberate attempt.
+  static const Duration cacheTtl = Duration(seconds: 5);
+
+  static DateTime? _cacheStamp;
+  static MemoryFacts? _cached;
+
+  /// In-flight coalescing: two callers in the same burst share one spawn
+  /// set instead of racing two identical process triples.
+  static Future<MemoryFacts?>? _sensing;
+
   /// Cached (file-backed) + free pages, in MB — what the OS could hand
   /// a new allocation by reclaiming the file cache, without squeezing
   /// running apps. The load gate's basis. On a vm_stat too old to
@@ -90,10 +106,28 @@ final class MemoryFacts {
     this.swapUsedMegabytes,
   });
 
-  /// Reads the facts fresh. Non-macOS (or any sensor failure) yields
-  /// null — never an exception.
+  /// Reads the facts, reusing the last parsed result inside [cacheTtl]
+  /// and sharing an in-flight sense across concurrent callers. Non-macOS
+  /// (or any sensor failure) yields null — never an exception.
   static Future<MemoryFacts?> current() async {
     if (!Platform.isMacOS) return null;
+    final stamp = _cacheStamp;
+    if (stamp != null && DateTime.now().difference(stamp) < cacheTtl) {
+      return _cached;
+    }
+    final pending = _sensing;
+    if (pending != null) return pending;
+    final sense = _sense();
+    _sensing = sense;
+    try {
+      return await sense;
+    } finally {
+      _sensing = null;
+    }
+  }
+
+  /// The one process-spawn path; stamps the cache on a successful parse.
+  static Future<MemoryFacts?> _sense() async {
     String? vmStat;
     String? memSize;
     String? swap;
@@ -107,7 +141,14 @@ final class MemoryFacts {
     } on ProcessException {
       return null;
     }
-    return MemoryFacts.parse(vmStat: vmStat, memSize: memSize, swap: swap);
+    final facts = MemoryFacts.parse(
+      vmStat: vmStat,
+      memSize: memSize,
+      swap: swap,
+    );
+    _cacheStamp = DateTime.now();
+    _cached = facts;
+    return facts;
   }
 
   /// Pure parser — pin-tested against recorded `vm_stat`/`sysctl`
@@ -245,14 +286,14 @@ final class MlxLoadRefusal implements Exception {
 
   String get message => weightsRequiredMegabytes == null
       ? 'weight load refused: ${availableMegabytes}MB available is below the '
-          '${requiredAvailableMegabytes}MB floor; free memory or load '
-          'anyway with explicit consent'
+            '${requiredAvailableMegabytes}MB floor; free memory or load '
+            'anyway with explicit consent'
       : 'weight load refused: the weights need '
-          '${weightsRequiredMegabytes}MB but only ${availableMegabytes}MB '
-          'is reclaimable — loading would leave '
-          '${availableMegabytes - weightsRequiredMegabytes!}MB under the '
-          '${pressurePointMegabytes}MB pressure point; free memory or '
-          'load anyway with explicit consent';
+            '${weightsRequiredMegabytes}MB but only ${availableMegabytes}MB '
+            'is reclaimable — loading would leave '
+            '${availableMegabytes - weightsRequiredMegabytes!}MB under the '
+            '${pressurePointMegabytes}MB pressure point; free memory or '
+            'load anyway with explicit consent';
 
   @override
   String toString() => message;
@@ -293,7 +334,8 @@ final class MlxLoadGate {
   /// (the host app, the OS's own headroom), not a per-model cost.
   final int reserveMegabytes;
 
-  /// The facts source (injectable for tests; production reads fresh).
+  /// The facts source (injectable for tests; production reads the short
+  /// [MemoryFacts.cacheTtl] window — deliberately not a periodic poller).
   final Future<MemoryFacts?> Function() readMemory;
 
   const MlxLoadGate({
@@ -330,8 +372,9 @@ final class MlxLoadGate {
     return (weightsMb * (1 + slackFraction)).ceil();
   }
 
-  /// Evaluates the gate on fresh facts. Returns the refusal when the
-  /// machine cannot hold the load, null when the load may proceed.
+  /// Evaluates the gate on sensed facts (the short on-demand cache).
+  /// Returns the refusal when the machine cannot hold the load, null
+  /// when the load may proceed.
   /// Unknown facts (sensor absent) allow — the caller may warn.
   /// [weightsBytes] switches to the size-aware shape (the model's
   /// requirement against the machine's pressure point); without it the
@@ -356,6 +399,30 @@ final class MlxLoadGate {
       pressurePointMegabytes: reserveMegabytes,
     );
   }
+}
+
+/// The weights bytes of a resolved snapshot directory, sized TRUTHFULLY:
+/// the sum of the file sizes actually on disk. Null when the directory is
+/// absent or empty — the caller then keeps the weights-unknown (floor)
+/// shape. This is what lets a lazy load gate the MODEL it is about to
+/// load instead of a flat floor (owner, 2026-11-28: "engine load refused
+/// is hardcoded rather than tried truthfully").
+int? directoryWeightsBytes(String? dir) {
+  if (dir == null || dir.isEmpty) return null;
+  final root = Directory(dir);
+  if (!root.existsSync()) return null;
+  var total = 0;
+  var files = 0;
+  for (final entity in root.listSync(recursive: true, followLinks: false)) {
+    if (entity is File) {
+      final length = entity.lengthSync();
+      if (length > 0) {
+        total += length;
+        files++;
+      }
+    }
+  }
+  return files == 0 ? null : total;
 }
 
 /// The typed lane saturation refusal: the lane holds [laneDepth]

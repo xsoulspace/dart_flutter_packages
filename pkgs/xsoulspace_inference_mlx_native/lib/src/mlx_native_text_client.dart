@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:xsoulspace_inference_core/xsoulspace_inference_core.dart';
 
+import 'laya_native_decision_engine.dart' show resolveQwenSnapshotDir;
 import 'laya_native_lfm2_chat_template.dart';
 import 'laya_native_lfm2_client.dart';
 import 'laya_native_qwen_chat_template.dart';
@@ -15,11 +19,68 @@ const bool _releaseVm = bool.fromEnvironment('dart.vm.product');
 
 /// The EOS stop's emitted token must not ride the answer (HF convention —
 /// the native stop keeps the token; the wire and the unified client strip
-/// its literal).
+/// its literal). A small model can emit a special token ANYWHERE — not only
+/// at the tail (`<|endoftext|>u` was observed live) — so strip every
+/// occurrence, not just the trailing one. The raw completion is preserved
+/// separately as evidence; this is the presentation cut only.
 String _stripEosLiteral(String text) => text
-    .replaceAll(RegExp(r'<\|im_end\|>$'), '')
-    .replaceAll(RegExp(r'<\|endoftext\|>$'), '')
+    .replaceAll(RegExp(r'<\|im_start\|>'), '')
+    .replaceAll(RegExp(r'<\|im_end\|>'), '')
+    .replaceAll(RegExp(r'<\|endoftext\|>'), '')
+    .replaceAll(RegExp(r'[ \t]+\n'), '\n')
     .trim();
+
+/// Qwen3.5's renderer prefills an EMPTY `<think>` block when thinking is
+/// off, but a small checkpoint can still emit its own `<think> … </think>`
+/// span. It is reasoning, never an answer: strip it from the presentation
+/// text regardless of the request's thinking switch. An unterminated span
+/// is stripped to the end so half a thought never reaches a beat.
+/// Qwen3.5 checkpoints renumber the ChatML special tokens (this machine's
+/// 0.8B uses 248044/248046, not Qwen3's 151643/151645). The native stop
+/// matches exact ids, so a hardcoded list makes the model overrun its own
+/// EOS and leak `<|endoftext|>` plus pretraining text into the answer.
+/// Resolve the ids from the checkpoint the client actually loads: added
+/// tokens first, then `config.json`, with the Qwen3 ids as a last resort.
+List<int> qwenCheckpointEosIds(String? snapshotDir) {
+  try {
+    final dir = resolveQwenSnapshotDir(snapshotDir);
+    final tokenizer = File('$dir/tokenizer.json');
+    if (tokenizer.existsSync()) {
+      final raw = jsonDecode(tokenizer.readAsStringSync()) as Map;
+      final ids = <int>[];
+      for (final entry in (raw['added_tokens'] as List? ?? const <Object?>[])) {
+        if (entry is! Map) continue;
+        final content = '${entry['content'] ?? ''}';
+        if ((content == '<|im_end|>' || content == '<|endoftext|>') &&
+            entry['id'] is int) {
+          ids.add(entry['id']! as int);
+        }
+      }
+      if (ids.isNotEmpty) return ids;
+    }
+    final config = File('$dir/config.json');
+    if (config.existsSync()) {
+      final raw = jsonDecode(config.readAsStringSync()) as Map;
+      final textConfig = raw['text_config'];
+      final eos =
+          raw['eos_token_id'] ??
+          (textConfig is Map ? textConfig['eos_token_id'] : null);
+      if (eos is int) return <int>[eos, 151643, 151645];
+    }
+  } on Object {
+    // A missing or unusual checkpoint keeps the historical ids, named in
+    // the fallback below — never a crash at construction time.
+  }
+  return const <int>[151645, 151643];
+}
+
+String _stripThinkSpan(String text) {
+  final start = text.indexOf('<think>');
+  if (start < 0) return text;
+  final close = text.indexOf('</think>', start + '<think>'.length);
+  final rest = close < 0 ? '' : text.substring(close + '</think>'.length);
+  return text.substring(0, start) + rest;
+}
 
 ({List<int> promptIds, List<int> ids, String text}) _toRecord(
   List<int> promptIds,
@@ -118,6 +179,7 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
     this._qwenEngine,
     this._qwenCacheScope,
     this._loadGate,
+    this._weightsBytesOf,
     MxlLane? lane,
   }) : _lane = lane ?? MxlLane();
 
@@ -170,11 +232,8 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
     toolSyntax: toolSyntax,
     samplingSupported: () => NativeQwenTextEngine.samplingApiSupported,
     loraAttachProbe: () => NativeQwenTextEngine.loraApiSupported,
-    attachLora:
-        (adapterPath, {scale = 1.0}) async => engine.attachLora(
-          adapterPath,
-          scale: scale,
-        ),
+    attachLora: (adapterPath, {scale = 1.0}) async =>
+        engine.attachLora(adapterPath, scale: scale),
     qwenEngine: () => engine,
     qwenCacheScope: cacheScope,
     loadGate: loadGate,
@@ -227,11 +286,8 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
     toolSyntax: toolSyntax,
     samplingSupported: () => NativeLfm2TextEngine.samplingApiSupported,
     loraAttachProbe: () => NativeLfm2TextEngine.loraApiSupported,
-    attachLora:
-        (adapterPath, {scale = 1.0}) async => engine.attachLora(
-          adapterPath,
-          scale: scale,
-        ),
+    attachLora: (adapterPath, {scale = 1.0}) async =>
+        engine.attachLora(adapterPath, scale: scale),
     loadGate: loadGate,
     lane: MxlLane(maxLaneDepth: maxLaneDepth),
   );
@@ -251,10 +307,24 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
     MlxLoadGate? loadGate = MlxLoadGate.defaults,
     int maxLaneDepth = 3,
   }) {
+    // The sizer resolves the SAME snapshot the load resolves (explicit
+    // dir, QWEN3_SNAPSHOT, else the newest cached cast — 0.8B preferred)
+    // and sums its files, so the gate judges the model it gates.
+    int? weightsBytesOf() {
+      try {
+        return directoryWeightsBytes(resolveQwenSnapshotDir(snapshotDir));
+      } on Object {
+        return null;
+      }
+    }
+
     NativeQwenTextEngine? engine;
+    // Qwen3.5 renumbers the ChatML special tokens: resolve from the exact
+    // snapshot this client loads, not from the Qwen3 ids.
+    final eosIds = qwenCheckpointEosIds(snapshotDir);
     final client = MlxNativeTextClient._(
       id: 'mlx_native_qwen',
-      eosIds: () => const <int>[151645, 151643],
+      eosIds: () => eosIds,
       generate: _boxedQwenGenerate(() => engine),
       render: _qwenRender,
       hasThinkingSwitch: true,
@@ -271,6 +341,7 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
       },
       qwenEngine: () => engine,
       loadGate: loadGate,
+      weightsBytesOf: weightsBytesOf,
       lane: MxlLane(maxLaneDepth: maxLaneDepth),
     );
     client._onUnloadEngine = () {
@@ -491,6 +562,12 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
   /// [MlxLoadGate.defaults]).
   final MlxLoadGate? _loadGate;
 
+  /// Sizes the weights the load is about to bring resident, so the gate
+  /// evaluates the SIZE-AWARE shape (the model's requirement against the
+  /// machine's pressure point) instead of the flat weights-unknown floor.
+  /// Null (or a null answer) keeps the floor shape.
+  final int? Function()? _weightsBytesOf;
+
   /// The generation lane: ONE decode at a time, bounded depth — the
   /// typed `engine_busy` refusal instead of an unbounded treadmill.
   final MxlLane _lane;
@@ -529,7 +606,10 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
   /// lazy casts over the nullable box their loader fills). Null never
   /// happens for the built-in casts; the public [attachLora] still names
   /// the refusal rather than crashing.
-  final Future<NativeLoraAttachment> Function(String adapterPath, {double scale})?
+  final Future<NativeLoraAttachment> Function(
+    String adapterPath, {
+    double scale,
+  })?
   _attachLora;
 
   /// Explicit checkpoint/finetune syntax; null refuses unqualified envelopes.
@@ -573,7 +653,20 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
       try {
         final gate = _loadGate;
         if (gate != null) {
-          final refusal = await gate.evaluate();
+          // Try TRUTHFULLY first: size the snapshot this load resolves,
+          // so a 400–700 MB cast is judged by its own requirement, not
+          // by a flat floor sized for the largest model (owner,
+          // 2026-11-28). Sizing failure degrades to the floor.
+          int? weightsBytes;
+          final sizeOf = _weightsBytesOf;
+          if (sizeOf != null) {
+            try {
+              weightsBytes = sizeOf();
+            } on Object {
+              weightsBytes = null;
+            }
+          }
+          final refusal = await gate.evaluate(weightsBytes: weightsBytes);
           if (refusal != null) throw refusal;
         }
         await _loadEngine();
@@ -831,7 +924,9 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
         task: request.task,
         structuredOutput: structuredOutput,
         rawOutput: rawOutput,
-        presentationText: normalized.data!.presentationText,
+        presentationText: _stripEosLiteral(
+          _stripThinkSpan(normalized.data!.presentationText),
+        ),
         toolCalls: normalized.data!.calls,
         meta: <String, dynamic>{
           'usage': <String, dynamic>{
@@ -901,6 +996,74 @@ final class MlxNativeTextClient implements LoraAttachableInferenceClient {
   /// [InferenceClient] contract.
   void dispose() {
     _disposed = true;
+  }
+
+  /// Token-level streaming for a conversational caller. Each event is a
+  /// NEW, presentation-clean slice (ChatML tokens and think spans are
+  /// removed); the caller owns the single durable final answer. Throws a
+  /// named `stream_unavailable` state when the checkpoint or ABI has no
+  /// native stream — callers fall back to the awaited [infer] path.
+  Stream<String> streamText(
+    InferenceRequest request, {
+    int maxTokens = 320,
+  }) async* {
+    if (!isAvailable) await load();
+    final engine = _qwenEngine?.call();
+    if (engine == null || !engine.supportsStreaming) {
+      throw StateError('stream_unavailable');
+    }
+    final prompt = _render(
+      system: request.systemPrompt,
+      user: request.prompt,
+      messages: nativeTextMessages(request),
+      tools: null,
+      thinking: thinking,
+    );
+    var raw = '';
+    var emitted = 0;
+    // Tag detection MUST run on the accumulated stream: a `<think>` span
+    // or an added-token literal split across deltas used to leak its
+    // closing half as a bare `</think>` / `<|im_end|>` slice. Hold back a
+    // tail that could still become a marker prefix.
+    int safeCut(String value) {
+      var cut = value.length;
+      for (final marker in const <String>[
+        '<think>',
+        '</think>',
+        '<|im_end|>',
+        '<|endoftext|>',
+        '<|im_start|>',
+      ]) {
+        for (var prefix = 1; prefix < marker.length; prefix++) {
+          if (value.endsWith(marker.substring(0, prefix))) {
+            final candidate = value.length - prefix;
+            if (candidate < cut) cut = candidate;
+          }
+        }
+      }
+      return cut;
+    }
+
+    Stream<String> flush(bool finalFlush) async* {
+      final cut = finalFlush ? raw.length : safeCut(raw);
+      if (cut <= emitted) return;
+      final clean = _stripEosLiteral(_stripThinkSpan(raw.substring(0, cut)));
+      if (clean.length > emitted) {
+        yield clean.substring(emitted);
+        emitted = clean.length;
+      }
+    }
+
+    await for (final delta in engine.generateStream(
+      prompt: prompt,
+      maxTokens: maxTokens,
+      stopOnEos: true,
+      eosIds: _eosIds(),
+    )) {
+      raw += delta.text;
+      yield* flush(false);
+    }
+    yield* flush(true);
   }
 
   /// Lazy form only: unloads the engine this client loaded (its

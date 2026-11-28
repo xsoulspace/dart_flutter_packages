@@ -541,20 +541,28 @@ String? resolveQwenSnapshotDir(String? override) {
   if (home == null) return null;
   final hub = Directory('$home/.cache/huggingface/hub');
   if (!hub.existsSync()) return null;
+  // Newest cast first (owner, 2026-11-28: there is no meaningful
+  // difference between Qwen3 0.6B — planned for removal — and
+  // Qwen3.5 0.8B; both are served by this package). A cached
+  // Qwen3.5-0.8B-4bit wins; the 0.6B checkout stays the fallback until
+  // it is actually removed.
+  Directory? fallback;
   for (final entry in hub.listSync()) {
-    if (entry.path.contains('Qwen3-0.6B-4bit')) {
-      final snapshots = Directory('${entry.path}/snapshots');
-      if (!snapshots.existsSync()) continue;
-      for (final snap in snapshots.listSync()) {
-        if (snap is Directory &&
-            File('${snap.path}/config.json').existsSync() &&
-            qwenSnapshotWeightsResolve(snap.path)) {
-          return snap.path;
-        }
+    final preferred = entry.path.contains('Qwen3.5-0.8B-4bit');
+    final legacy = entry.path.contains('Qwen3-0.6B-4bit');
+    if (!preferred && !legacy) continue;
+    final snapshots = Directory('${entry.path}/snapshots');
+    if (!snapshots.existsSync()) continue;
+    for (final snap in snapshots.listSync()) {
+      if (snap is Directory &&
+          File('${snap.path}/config.json').existsSync() &&
+          qwenSnapshotWeightsResolve(snap.path)) {
+        if (preferred) return snap.path;
+        fallback ??= snap;
       }
     }
   }
-  return null;
+  return fallback?.path;
 }
 
 /// One cached Qwen3 text cast discovered under the HF hub cache.
