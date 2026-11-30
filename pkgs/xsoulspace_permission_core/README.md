@@ -35,6 +35,47 @@ final gate = PermissionGate(
 final decision = await gate.resolve(request);
 ```
 
+## Scaled decisions: scoped rules
+
+When there are many projects/channels/tasks, one prompt per tool call
+becomes a rubber-stamp. A `ScopedPermissionRule` records ONE durable
+answer keyed by a `PermissionScope` path and a tool kind:
+
+```dart
+final rules = ScopedPermissionRuleStore();
+rules.put(
+  ScopedPermissionRule(
+    id: 'edits:project-a',
+    scope: PermissionScope.project('project-a'),
+    kinds: {PermissionKind.edit, PermissionKind.move},
+    effect: PermissionRuleEffect.allow,
+  ),
+);
+
+final gate = PermissionGate(
+  policies: [rules, PermissionStance.ask.policy()], // ask is the fallback
+  onEscalate: myConsentSurface,
+);
+
+rules.veto(
+  ScopedPermissionRule(                 // a human veto beats every allow
+    id: 'veto:task-42:execute',
+    scope: PermissionScope.task('project-a', 'channel-1', 'task-42'),
+    kinds: {PermissionKind.execute},
+    effect: PermissionRuleEffect.deny,
+    reason: 'no shell in this task',
+  ),
+);
+rules.revoke('edits:project-a');         // revoke any rule by id
+```
+
+Precedence: any matching veto DENIES (deny dominates allow at every
+depth); otherwise the deepest matching allow wins; equal specificity is
+broken by rule id, so the answer does not depend on insertion order;
+nothing matching escalates — `ask` stays the default. A scope is a strict
+prefix: a project rule covers its channels and tasks, never a sibling
+project. A channel or task rule cannot cross a project boundary.
+
 ## Consumers
 
 - **Last Answer** — `ChatPermissionPolicy` (ask / WS-edits / full)

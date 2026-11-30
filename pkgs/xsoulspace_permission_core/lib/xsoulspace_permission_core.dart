@@ -17,6 +17,10 @@
 ///   no sink DENIES (deny-by-default is structural).
 /// - [PermissionGrantStore] — where allowances live, with the
 ///   single-use law for `once` grants.
+/// - [PermissionScope] and `scoped_permission_rules` — durable rules keyed
+///   by project/channel/task path and tool kind, with deterministic
+///   precedence, inherited scope, vetoes and revocation. Uncovered
+///   requests still escalate (`ask` remains the default).
 ///
 /// Transports (ACP round-trips, CRDT doc routers, OS dialogs) stay
 /// product-side: they adapt wire shapes to [PermissionRequest], route
@@ -31,5 +35,7 @@ export 'src/permission_grants.dart';
 export 'src/permission_kind.dart';
 export 'src/permission_policy.dart';
 export 'src/permission_request.dart';
+export 'src/permission_scope.dart';
 export 'src/permission_stance.dart';
 export 'src/policies.dart';
+export 'src/scoped_permission_rules.dart';

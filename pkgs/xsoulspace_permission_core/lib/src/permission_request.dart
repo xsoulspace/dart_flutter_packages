@@ -1,4 +1,5 @@
 import 'permission_kind.dart';
+import 'permission_scope.dart';
 
 /// One thing asking for authority — pure data, no transport.
 ///
@@ -17,6 +18,7 @@ final class PermissionRequest {
     this.origin,
     this.subject,
     this.requestedAt,
+    this.scope = PermissionScope.global,
   });
 
   /// Opaque correlation id — the tool call, dialog or announcement this
@@ -54,6 +56,11 @@ final class PermissionRequest {
   /// When the request was raised (transport clocks differ; advisory).
   final DateTime? requestedAt;
 
+  /// The project/channel/task path this request belongs to. Defaults to
+  /// [PermissionScope.global], so transports that do not model scopes
+  /// keep the old behaviour and only global rules can auto-answer them.
+  final PermissionScope scope;
+
   @override
   bool operator ==(Object other) =>
       other is PermissionRequest &&
@@ -64,7 +71,8 @@ final class PermissionRequest {
       other.details == details &&
       other.origin == origin &&
       other.subject == subject &&
-      other.requestedAt == requestedAt;
+      other.requestedAt == requestedAt &&
+      other.scope == scope;
 
   @override
   int get hashCode => Object.hash(
@@ -76,10 +84,12 @@ final class PermissionRequest {
     origin,
     subject,
     requestedAt,
+    scope,
   );
 
   @override
   String toString() =>
       'PermissionRequest($id, ${kind.wireName}, $title'
-      '${subject == null ? '' : ', subject: $subject'})';
+      '${subject == null ? '' : ', subject: $subject'}'
+      '${scope == PermissionScope.global ? '' : ', $scope'})';
 }
